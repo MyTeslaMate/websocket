@@ -58,6 +58,14 @@ const ENFORCE_TOKEN = process.env.ENFORCE_TOKEN === "true";
 const OPENTOPODATA_URL = process.env.OPENTOPODATA_URL || "";
 const OPENTOPODATA_DATASET = process.env.OPENTOPODATA_DATASET || "copernicus90";
 const OPENTOPODATA_TIMEOUT_MS = parseInt(process.env.OPENTOPODATA_TIMEOUT_MS || "2000", 10);
+// Hard cap on a whole lookup, socket-queue wait included.
+const OPENTOPODATA_DEADLINE_MS = parseInt(process.env.OPENTOPODATA_DEADLINE_MS || "3000", 10);
+// Circuit breaker: after this many consecutive failures, skip lookups for the
+// cool-down (frames go out with an empty elevation, as when OTD is disabled).
+const OPENTOPODATA_BREAKER_FAILURES = parseInt(process.env.OPENTOPODATA_BREAKER_FAILURES || "20", 10);
+const OPENTOPODATA_BREAKER_COOLDOWN_MS = parseInt(process.env.OPENTOPODATA_BREAKER_COOLDOWN_MS || "30000", 10);
+let otdFailures = 0;
+let otdOpenUntil = 0;
 const ELEVATION_CACHE_MAX = parseInt(process.env.OPENTOPODATA_CACHE_MAX || "50000", 10);
 // Bound concurrency to the single OTD instance: without this the forwarder
 // fires an unbounded burst of lookups that overwhelms OTD (queries time out and
@@ -110,13 +118,24 @@ async function getElevation(lat, lng) {
   if (cached !== undefined) {
     return cached;
   }
+  // Circuit open: OTD failed repeatedly, skip lookups until the cool-down ends
+  // so frames are forwarded at once instead of queueing behind a dead service.
+  if (Date.now() < otdOpenUntil) {
+    return "";
+  }
   try {
     const url =
       `${OPENTOPODATA_URL.replace(/\/$/, "")}/v1/${OPENTOPODATA_DATASET}` +
       `?locations=${lat},${lng}`;
     // Use the http/https module (not global fetch): the Bitnami node runtime
     // this runs on has no fetch/AbortSignal.timeout.
-    const body = await fetchJson(url, OPENTOPODATA_TIMEOUT_MS);
+    // The per-request timeout only starts once the agent assigns a socket, so
+    // when OTD stalls, queued lookups wait without bound and every POST from
+    // the telemetry pullers hangs until their 30 s client timeout, stalling
+    // PubSub ingestion fleet-wide (02/12/2026: OTD OOMKilled). Cap the whole
+    // lookup, queue time included.
+    const body = await withDeadline(fetchJson(url, OPENTOPODATA_TIMEOUT_MS), OPENTOPODATA_DEADLINE_MS);
+    otdFailures = 0;
     const elevation =
       body && body.results && body.results[0] && body.results[0].elevation;
     if (elevation === null || elevation === undefined) {
@@ -127,9 +146,28 @@ async function getElevation(lat, lng) {
     elevationCacheSet(key, rounded);
     return rounded;
   } catch (error) {
+    otdFailures++;
+    if (otdFailures >= OPENTOPODATA_BREAKER_FAILURES && Date.now() >= otdOpenUntil) {
+      otdOpenUntil = Date.now() + OPENTOPODATA_BREAKER_COOLDOWN_MS;
+      otdFailures = 0;
+      console.error(`Elevation lookups paused for ${OPENTOPODATA_BREAKER_COOLDOWN_MS} ms after repeated failures`);
+    }
     console.error("Elevation lookup failed:", String(error));
     return "";
   }
+}
+
+/**
+ * Reject when `promise` has not settled within `ms`.
+ */
+function withDeadline(promise, ms) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("deadline")), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
 }
 
 /**

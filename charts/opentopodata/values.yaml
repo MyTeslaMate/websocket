@@ -53,10 +53,12 @@ service:
 resources:
   requests:
     cpu: 250m
-    memory: 512Mi
+    memory: 1Gi
+  # 2Gi was OOMKilled on 02/12/2026 after 49 days of uptime (935Mi 15 min after
+  # the restart), which stalled websocket-node and the telemetry ingestion.
   limits:
     cpu: "2"
-    memory: 2Gi
+    memory: 3Gi
 
 # Probes hit /health, which loads the config + datasets, so a Pod only becomes
 # Ready once the DEM tiles are actually readable on the mounted volume.
