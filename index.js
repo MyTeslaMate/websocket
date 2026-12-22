@@ -445,12 +445,24 @@ async function transformMessage(data) {
     }
 
     let associativeArray = {};
+    // Whether THIS frame (not lastValues, which persists forever once a
+    // field has ever been seen) actually carries a Location event. Tesla
+    // streams Gear/VehicleSpeed far more often than Location, so a frame
+    // containing only those fields must not be forwarded as if it were a
+    // fresh position: TeslaMate (vehicle.ex) inserts a position row on
+    // every forwarded stream frame while driving, with no freshness check
+    // of its own. Forwarding a Gear/VehicleSpeed-only frame previously
+    // reused the stale cached Latitude/Longitude from lastValues, which
+    // TeslaMate then logged as a brand new (but stale) position — the
+    // duplicated-position bug reported in BRI-1217.
+    let locationInThisFrame = false;
 
     // Extract data from JSON event
     jsonData.data.forEach((item) => {
       if (item.value.locationValue) {
         associativeArray["Latitude"] = item.value.locationValue.latitude;
         associativeArray["Longitude"] = item.value.locationValue.longitude;
+        locationInThisFrame = true;
       } else {
 
         if (item.value.shiftStateValue) {
@@ -532,7 +544,13 @@ async function transformMessage(data) {
 
     lastTags[jsonData.vin] = new Date().getTime();
 
-    if (associativeArray["Latitude"] && associativeArray["Longitude"] && associativeArray["Gear"] && associativeArray["Gear"] != "") {
+    if (
+      locationInThisFrame &&
+      associativeArray["Latitude"] &&
+      associativeArray["Longitude"] &&
+      associativeArray["Gear"] &&
+      associativeArray["Gear"] != ""
+    ) {
       // Record the floor only for frames we actually forward, and only when the
       // timestamp is usable, so the monotonic guard above stays consistent.
       if (Number.isFinite(createdAtMs)) {
