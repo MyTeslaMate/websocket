@@ -42,6 +42,16 @@ function enqueueByVin(vin, task) {
 // earlier one
 let lastForwardedTs = {};
 
+// Last Gear value actually forwarded per VIN. A genuine Gear transition
+// (e.g. D -> P: end of drive, or P -> D: start of drive) must reach
+// TeslaMate even without a fresh Location in the same frame — the vehicle
+// just started or stopped moving, so the last known coordinate is still
+// accurate, and TeslaMate's own end-of-drive detection depends on seeing
+// that transition over the stream rather than waiting on its slower REST
+// fallback poll. Only a REPEATED Gear value (still driving, no new info)
+// stays gated on locationInThisFrame below.
+let lastForwardedGear = {};
+
 // When false (default), a token that fails validation on data:subscribe_oauth
 // is still allowed through (migration grace period) so clients that authenticate
 // the old way keep streaming. Set ENFORCE_TOKEN=true to reject invalid tokens.
@@ -445,12 +455,24 @@ async function transformMessage(data) {
     }
 
     let associativeArray = {};
+    // Whether THIS frame (not lastValues, which persists forever once a
+    // field has ever been seen) actually carries a Location event. Tesla
+    // streams Gear/VehicleSpeed far more often than Location, so a frame
+    // containing only those fields must not be forwarded as if it were a
+    // fresh position: TeslaMate (vehicle.ex) inserts a position row on
+    // every forwarded stream frame while driving, with no freshness check
+    // of its own. Forwarding a Gear/VehicleSpeed-only frame previously
+    // reused the stale cached Latitude/Longitude from lastValues, which
+    // TeslaMate then logged as a brand new (but stale) position — the
+    // duplicated-position bug reported in BRI-1217.
+    let locationInThisFrame = false;
 
     // Extract data from JSON event
     jsonData.data.forEach((item) => {
       if (item.value.locationValue) {
         associativeArray["Latitude"] = item.value.locationValue.latitude;
         associativeArray["Longitude"] = item.value.locationValue.longitude;
+        locationInThisFrame = true;
       } else {
 
         if (item.value.shiftStateValue) {
@@ -532,12 +554,24 @@ async function transformMessage(data) {
 
     lastTags[jsonData.vin] = new Date().getTime();
 
-    if (associativeArray["Latitude"] && associativeArray["Longitude"] && associativeArray["Gear"] && associativeArray["Gear"] != "") {
+    const gearChanged =
+      associativeArray["Gear"] !== undefined &&
+      associativeArray["Gear"] !== "" &&
+      lastForwardedGear[vin] !== associativeArray["Gear"];
+
+    if (
+      (locationInThisFrame || gearChanged) &&
+      associativeArray["Latitude"] &&
+      associativeArray["Longitude"] &&
+      associativeArray["Gear"] &&
+      associativeArray["Gear"] != ""
+    ) {
       // Record the floor only for frames we actually forward, and only when the
       // timestamp is usable, so the monotonic guard above stays consistent.
       if (Number.isFinite(createdAtMs)) {
         lastForwardedTs[vin] = createdAtMs;
       }
+      lastForwardedGear[vin] = associativeArray["Gear"];
       return r;
     } else {
       //console.error("no gps data");
