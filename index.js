@@ -42,6 +42,16 @@ function enqueueByVin(vin, task) {
 // earlier one
 let lastForwardedTs = {};
 
+// Last Gear value actually forwarded per VIN. A genuine Gear transition
+// (e.g. D -> P: end of drive, or P -> D: start of drive) must reach
+// TeslaMate even without a fresh Location in the same frame — the vehicle
+// just started or stopped moving, so the last known coordinate is still
+// accurate, and TeslaMate's own end-of-drive detection depends on seeing
+// that transition over the stream rather than waiting on its slower REST
+// fallback poll. Only a REPEATED Gear value (still driving, no new info)
+// stays gated on locationInThisFrame below.
+let lastForwardedGear = {};
+
 // When false (default), a token that fails validation on data:subscribe_oauth
 // is still allowed through (migration grace period) so clients that authenticate
 // the old way keep streaming. Set ENFORCE_TOKEN=true to reject invalid tokens.
@@ -544,8 +554,13 @@ async function transformMessage(data) {
 
     lastTags[jsonData.vin] = new Date().getTime();
 
+    const gearChanged =
+      associativeArray["Gear"] !== undefined &&
+      associativeArray["Gear"] !== "" &&
+      lastForwardedGear[vin] !== associativeArray["Gear"];
+
     if (
-      locationInThisFrame &&
+      (locationInThisFrame || gearChanged) &&
       associativeArray["Latitude"] &&
       associativeArray["Longitude"] &&
       associativeArray["Gear"] &&
@@ -556,6 +571,7 @@ async function transformMessage(data) {
       if (Number.isFinite(createdAtMs)) {
         lastForwardedTs[vin] = createdAtMs;
       }
+      lastForwardedGear[vin] = associativeArray["Gear"];
       return r;
     } else {
       //console.error("no gps data");
